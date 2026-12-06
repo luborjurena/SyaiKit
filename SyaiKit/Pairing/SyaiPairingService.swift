@@ -144,8 +144,9 @@ public final class SyaiPairingService {
     /// straight to step 3 instead of trying to activate the sensor again.
     public func activate(
         preselectedIdentity: SyaiSensorIdentity? = nil,
+        extendSensor: Bool = false,
         pendingBind: (@Sendable(String) -> SyaiPendingBind?)? = nil,
-        onActivated: (@Sendable(SyaiPendingBind) -> Void)? = nil,
+        onActivated: (@Sendable(SyaiPendingBind) async -> Void)? = nil,
         onStage: @Sendable @escaping (Stage) -> Void = { _ in }
     ) async throws -> AttachOutcome {
         logger.info("pairing start app=\(SyaiDiagnostics.appVersionStamp) verbose=\(SyaiDiagnostics.verboseBLELogging)")
@@ -165,11 +166,12 @@ public final class SyaiPairingService {
         let identity = try await resolveIdentity(knownIdentity: preselectedIdentity, onStage: onStage)
         pairMAC = identity.mac
 
-        let pending: SyaiPendingBind
+        var pending: SyaiPendingBind
         var expectedCoefficients: [Double]?
         var activationPeripheralID: UUID?
-        if let resumed = pendingBind?(identity.mac) {
-            logger.info("resuming pairing for \(SyaiRedact.mac(identity.mac)): sensor already activated, going straight to the bind")
+        let resumed = pendingBind?(identity.mac)
+        if let resumed {
+            logger.info("resuming pairing for \(SyaiRedact.mac(identity.mac))")
             pending = resumed
         } else {
             onStage(.resolvingCalibration)
@@ -202,7 +204,7 @@ public final class SyaiPairingService {
             while outcome == nil {
                 attempt += 1
                 do {
-                    outcome = try await sensorKit.activateRemotely(identity: identity) { authDev, authFlag in
+                    outcome = try await sensorKit.activateRemotely(identity: identity, prepareOnly: extendSensor) { authDev, authFlag in
                         try await provider.authorizeActivation(mac: identity.mac, authDev: authDev, authFlag: authFlag)
                     }
                 } catch {
@@ -215,7 +217,7 @@ public final class SyaiPairingService {
                     }
                     guard Self.isRetryableActivationFailure(error), attempt < Self.maxActivationAttempts else {
                         if let activateAttemptedAt {
-                            onActivated?(SyaiPendingBind(
+                            await onActivated?(SyaiPendingBind(
                                 mac: identity.mac, deviceVersion: validation.deviceVersion, activatedAt: activateAttemptedAt
                             ))
                         }
@@ -227,7 +229,7 @@ public final class SyaiPairingService {
                 }
             }
             guard let outcome else { throw Failure.underlying("Activation failed.") }
-            if !outcome.didActivate, activateAttemptedAt == nil {
+            if !outcome.didActivate, !outcome.needsPreparation, activateAttemptedAt == nil {
                 logger.warning("sensor was already activated before this attempt; binding with the current time as its start")
             }
             activationPeripheralID = outcome.peripheralID
@@ -237,8 +239,36 @@ public final class SyaiPairingService {
             // Started on this attempt → now; already active after an interrupted
             // activate write on an earlier attempt → that write's time.
             let activatedAt = outcome.didActivate ? Date() : (activateAttemptedAt ?? Date())
-            pending = SyaiPendingBind(mac: identity.mac, deviceVersion: deviceVersion, activatedAt: activatedAt)
-            onActivated?(pending)
+            pending = SyaiPendingBind(mac: identity.mac,
+                                      deviceVersion: outcome.needsPreparation ? outcome.firmwareVersion : deviceVersion,
+                                      activatedAt: activatedAt,
+                                      preparationPeripheral: outcome.needsPreparation ? outcome.peripheralID : nil)
+            await onActivated?(pending)
+        }
+
+        if let peripheral = pending.preparationPeripheral {
+            onStage(.activating)
+            let materials: SyaiProvisioning
+            if resumed != nil, let bound = try await boundSensorLookup?.boundSensor(),
+               bound.mac.caseInsensitiveCompare(identity.mac) == .orderedSame {
+                materials = SyaiProvisioning(deviceInfo: bound.deviceInfo, keyGroup: bound.keyGroup)
+            } else {
+                materials = try await binder.bindForPreparation(mac: identity.mac, firmware: pending.deviceVersion)
+            }
+            if let expectedCoefficients, !Self.coefficientsMatch(expectedCoefficients, materials.deviceInfo.coefficients) {
+                throw Failure.calibrationMismatch
+            }
+            expectedCoefficients = materials.deviceInfo.coefficients
+            let preparation = pending
+            let duration = try await sensorKit.activateExtended(preparation, materials: materials) { seconds in
+                pending = SyaiPendingBind(mac: preparation.mac, deviceVersion: preparation.deviceVersion, activatedAt: Date(),
+                                          preparationPeripheral: peripheral, acceptedDuration: seconds)
+                await onActivated?(pending)
+            }
+            activationPeripheralID = peripheral
+            pending = SyaiPendingBind(mac: identity.mac, deviceVersion: Self.deviceVersion(fromFirmware: pending.deviceVersion),
+                                      activatedAt: pending.activatedAt, acceptedDuration: duration ?? pending.acceptedDuration)
+            await onActivated?(pending)
         }
 
         onStage(.binding)
@@ -251,11 +281,13 @@ public final class SyaiPairingService {
             expectedPeripheralID: activationPeripheralID, onStage: onStage
         )
 
+        var deviceInfo = provisioning.deviceInfo
+        if let duration = pending.acceptedDuration { deviceInfo.activeDuration = duration }
         pairSucceeded = true
         return makeOutcome(
             mac: identity.mac,
             session: session,
-            deviceInfo: provisioning.deviceInfo,
+            deviceInfo: deviceInfo,
             activatedAt: pending.activatedAt,
             methodBlob: methodBlob
         )

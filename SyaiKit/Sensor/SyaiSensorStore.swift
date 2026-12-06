@@ -21,7 +21,7 @@ public struct SyaiSensorRecord: Equatable, Sendable, Identifiable, RawRepresenta
     /// fetch; never fabricated.
     public var serverDeviceId: Int?
     /// Encrypted adjust-program blob from the bind response's `method` field,
-    /// persisted verbatim (decrypt/compare is deliberately not ported).
+    /// persisted verbatim alongside the device record.
     public var methodBlob: String?
 
     public var id: String { deviceInfo.mac }
@@ -182,14 +182,7 @@ public struct SyaiSensorStore: Equatable, Sendable, RawRepresentable {
 
     public mutating func updateActiveCalibration(_ calibration: Calibration) {
         guard let activeMAC, let idx = records.firstIndex(where: { $0.mac == activeMAC }) else { return }
-        let old = records[idx].deviceInfo
-        records[idx].deviceInfo = DeviceInfo(
-            mac: old.mac, serialNo: old.serialNo, batchNo: old.batchNo,
-            deviceType: old.deviceType, deviceVersion: old.deviceVersion,
-            coefficients: calibration.coefficients, k: calibration.k, b: calibration.b,
-            produceTime: old.produceTime, expireTime: old.expireTime,
-            activeDuration: old.activeDuration, preheatDuration: old.preheatDuration
-        )
+        records[idx].deviceInfo.updateCalibration(calibration)
     }
 
     public mutating func updateActiveDeviceInfo(_ deviceInfo: DeviceInfo) {
@@ -287,7 +280,12 @@ public struct SyaiPendingBind: Equatable, Sendable, RawRepresentable {
     public let deviceVersion: String
     public let activatedAt: Date
 
-    public init(mac: String, deviceVersion: String, activatedAt: Date) {
+    let preparationPeripheral: UUID?
+    let acceptedDuration: TimeInterval?
+
+    public init(mac: String, deviceVersion: String, activatedAt: Date, preparationPeripheral: UUID? = nil, acceptedDuration: TimeInterval? = nil) {
+        self.preparationPeripheral = preparationPeripheral
+        self.acceptedDuration = acceptedDuration
         self.mac = mac
         self.deviceVersion = deviceVersion
         self.activatedAt = activatedAt
@@ -300,11 +298,16 @@ public struct SyaiPendingBind: Equatable, Sendable, RawRepresentable {
               let activatedAt = rawValue["activatedAt"] as? Date
         else { return nil }
         self.mac = mac
+        preparationPeripheral = (rawValue["preparationPeripheral"] as? String).flatMap(UUID.init(uuidString:))
+        acceptedDuration = rawValue["acceptedDuration"] as? Double
         deviceVersion = rawValue["deviceVersion"] as? String ?? ""
         self.activatedAt = activatedAt
     }
 
     public var rawValue: RawValue {
-        ["mac": mac, "deviceVersion": deviceVersion, "activatedAt": activatedAt]
+        var raw: RawValue = ["mac": mac, "deviceVersion": deviceVersion, "activatedAt": activatedAt]
+        raw["preparationPeripheral"] = preparationPeripheral?.uuidString
+        raw["acceptedDuration"] = acceptedDuration
+        return raw
     }
 }

@@ -29,7 +29,7 @@ final class SyaiGlucoseDecoderTests: XCTestCase {
     func testRPNEvaluatorBasicOps() throws {
         // "2 3 ad" = 5 ; "5 R0 ml" reads register 0 (=5) → 25 ; last statement wins.
         let env = SyaiRPNEvaluator.Environment(v: [], c: [])
-        let result = try SyaiRPNEvaluator.evaluateProgram("2 3 ad;5 R0 ml", environment: env)
+        let result = try SyaiRPNEvaluator.evaluateProgram(.init("2 3 ad;5 R0 ml"), environment: env)
         XCTAssertEqual(result, 25.0, accuracy: 1E-9)
     }
 
@@ -40,22 +40,22 @@ final class SyaiGlucoseDecoderTests: XCTestCase {
         // regime boundary, V2 <= C12 = 172800s) and read dosing-grade low past it.
         let env = SyaiRPNEvaluator.Environment(v: [], c: [])
         XCTAssertEqual(
-            try SyaiRPNEvaluator.evaluateStatement("1 2 99 le", environment: env),
+            try SyaiRPNEvaluator.evaluateProgram(.init("1 2 99 le"), environment: env),
             99.0,
             "1 <= 2 holds -> the true-value (99)"
         )
         XCTAssertEqual(
-            try SyaiRPNEvaluator.evaluateStatement("3 2 99 le", environment: env),
+            try SyaiRPNEvaluator.evaluateProgram(.init("3 2 99 le"), environment: env),
             0.0,
             "3 <= 2 does not hold -> 0"
         )
         XCTAssertEqual(
-            try SyaiRPNEvaluator.evaluateStatement("3 2 99 gt", environment: env),
+            try SyaiRPNEvaluator.evaluateProgram(.init("3 2 99 gt"), environment: env),
             99.0,
             "3 > 2 holds -> the true-value (99)"
         )
         XCTAssertEqual(
-            try SyaiRPNEvaluator.evaluateStatement("1 2 99 gt", environment: env),
+            try SyaiRPNEvaluator.evaluateProgram(.init("1 2 99 gt"), environment: env),
             0.0,
             "1 > 2 does not hold -> 0"
         )
@@ -63,7 +63,7 @@ final class SyaiGlucoseDecoderTests: XCTestCase {
 
     func testRPNComparatorsUnderflowBelowThreeOperands() {
         let env = SyaiRPNEvaluator.Environment(v: [], c: [])
-        XCTAssertThrowsError(try SyaiRPNEvaluator.evaluateStatement("1 2 le", environment: env)) { error in
+        XCTAssertThrowsError(try SyaiRPNEvaluator.evaluateProgram(.init("1 2 le"), environment: env)) { error in
             guard case SyaiRPNEvaluator.EvalError.stackUnderflow = error else {
                 return XCTFail("expected .stackUnderflow, got \(error)")
             }
@@ -98,7 +98,7 @@ final class SyaiGlucoseDecoderTests: XCTestCase {
 
         func r4(atV2 v2: Double) throws -> Double {
             let env = SyaiRPNEvaluator.Environment(v: [0, 0, v2], c: coeffs)
-            return try SyaiRPNEvaluator.evaluateStatement(statement5, environment: env)
+            return try SyaiRPNEvaluator.evaluateProgram(.init(statement5), environment: env)
         }
 
         // Just under the 48h boundary: still ramping (T), essentially 1.0 but not
@@ -123,7 +123,7 @@ final class SyaiGlucoseDecoderTests: XCTestCase {
     func testRoundIsBinaryValueDigits() throws {
         // rd = round(value, ndigits). "12.345 1 rd" → 12.3
         let env = SyaiRPNEvaluator.Environment(v: [], c: [])
-        XCTAssertEqual(try SyaiRPNEvaluator.evaluateStatement("12.345 1 rd", environment: env), 12.3, accuracy: 1E-9)
+        XCTAssertEqual(try SyaiRPNEvaluator.evaluateProgram(.init("12.345 1 rd"), environment: env), 12.3, accuracy: 1E-9)
     }
 
     func testResidualStackIsReducedNotRejected() throws {
@@ -134,7 +134,7 @@ final class SyaiGlucoseDecoderTests: XCTestCase {
         // program, just a defensive backstop kept in case a future statement isn't
         // perfectly balanced).
         let env = SyaiRPNEvaluator.Environment(v: [1, 2, 3], c: [])
-        XCTAssertNoThrow(try SyaiRPNEvaluator.evaluateStatement("V0 V1 ad V2", environment: env))
+        XCTAssertNoThrow(try SyaiRPNEvaluator.evaluateProgram(.init("V0 V1 ad V2"), environment: env))
     }
 
     func testGlucoseProgramEvaluatesWithDefaults() throws {
@@ -155,6 +155,15 @@ final class SyaiGlucoseDecoderTests: XCTestCase {
         )
         XCTAssertEqual(out.condition, .belowRange)
         XCTAssertEqual(out.adjustedGlucoseMgDL, SyaiGlucoseDecoder.minDisplayableMgDL)
+    }
+
+    func testSixteenCoefficientProfileCannotPublishWithoutAValidMethodResult() {
+        let coefficients = Array(repeating: 1.0, count: 16)
+        let raw = SyaiGlucoseDecoder.RawChannels(v0: 100, v1: 20, v2: 10000)
+        for method in [nil, "V0 0 dv", "0", "41", "C14 C15"] as [String?] {
+            let calibration = Calibration(coefficients: coefficients, k: 1, b: 0, method: method)
+            XCTAssertThrowsError(try SyaiGlucoseDecoder().glucose(from: raw, calibration: calibration))
+        }
     }
 
     func testCalibrationKAndBHaveNoEffect() throws {

@@ -13,6 +13,14 @@ import XCTest
 /// Covers the account-backed device binder through a stubbed `URLProtocol`:
 /// no request ever leaves the machine.
 final class SyaiServerDeviceBinderTests: XCTestCase {
+    func testPreparationBindSendsActiveTimeInMilliseconds() {
+        let body = SyaiServerDeviceBinder.preparationBindBody(
+            mac: "665544332211", firmware: "V1.7", userId: "test",
+            preparedAt: Date(timeIntervalSince1970: 1_796_515_200.125)
+        )
+        XCTAssertEqual(body["activeTime"] as? Int, 1_796_515_200_125)
+    }
+
     /// A logged-out (template) backend has no refresh token, so bind must throw
     /// `notConfigured` without touching the network.
     func testBindThrowsWhenNotConfigured() async {

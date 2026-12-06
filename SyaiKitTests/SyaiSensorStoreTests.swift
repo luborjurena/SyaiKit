@@ -405,6 +405,13 @@ final class SyaiSensorStoreTests: XCTestCase {
 
     /// The pending-bind marker round-trips through rawState, and state
     /// persisted without the slot decodes it as nil.
+    func testExtendedPairingResumesWithTheSameSensorAndWearTime() {
+        let pending = SyaiPendingBind(mac: "AAA", deviceVersion: "V1.7", activatedAt: Date(),
+                                      preparationPeripheral: UUID(), acceptedDuration: 29 * 86400)
+        let store = SyaiSensorStore(pendingBind: pending)
+        XCTAssertEqual(SyaiSensorStore(rawValue: store.rawValue)?.pendingBind, pending)
+    }
+
     func testPendingBindRawStateRoundTrip() throws {
         var store = SyaiSensorStore()
         XCTAssertNil(

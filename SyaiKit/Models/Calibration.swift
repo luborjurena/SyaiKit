@@ -7,14 +7,21 @@
 //
 
 public struct Calibration: Equatable, Sendable {
-    /// C0..C13. Must be exactly 14 entries.
+    /// All factory coefficients in sensor order.
     public let coefficients: [Double]
 
-    // Provided by Syai but not used anywhere and so far observed to be K=B=1.
+    let sensorProgram: SyaiRPNEvaluator.Program?
+
+    /// Factory calibration values used when preparing the sensor.
     public let k: Double
     public let b: Double
 
     public init(coefficients: [Double], k: Double, b: Double) {
+        self.init(coefficients: coefficients, k: k, b: b, method: nil)
+    }
+
+    init(coefficients: [Double], k: Double, b: Double, method: String?) {
+        sensorProgram = method.map(SyaiRPNEvaluator.Program.init)
         self.coefficients = coefficients
         self.k = k
         self.b = b

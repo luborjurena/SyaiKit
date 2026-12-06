@@ -224,7 +224,7 @@ public final class SyaiCGMManager: CGMManager, @unchecked Sendable {
         if let pending = state.sensors.pendingBind {
             logger
                 .warning(
-                    "pending bind for \(SyaiRedact.mac(pending.mac)): the sensor was activated but its bind didn't complete. Re-run pairing for it to resume at the bind."
+                    "pending bind for \(SyaiRedact.mac(pending.mac)): pair this sensor again to finish setup."
                 )
         }
     }

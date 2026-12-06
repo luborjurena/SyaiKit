@@ -93,7 +93,7 @@ public struct SyaiBoundSensorLookup: Sendable {
             do {
                 let authInfo = try await client.authInfo(mac: mac)
                 logger.info("authInfo response: \(String(data: authInfo.raw, encoding: .utf8) ?? "<\(authInfo.raw.count) bytes>")")
-                body = Self.merged(bound: body, authInfo: authInfo.raw)
+                body = try Self.merged(bound: body, authInfo: authInfo.raw)
             } catch {
                 logger.warning("authInfo failed for the bound sensor: \(String(describing: error))")
                 if Self.missingForAdoption(body) { throw error }
@@ -110,18 +110,23 @@ public struct SyaiBoundSensorLookup: Sendable {
         }
         let code = (root["code"] as? String) ?? "OK"
         guard code == "OK" else { throw LookupError.business(code: code) }
-        guard let body = root["data"] as? [String: Any],
-              let mac = body["mac"] as? String, !mac.isEmpty
-        else { return nil }
+        guard let data = root["data"] as? [String: Any] else { return nil }
+        let body = SyaiBindResult.sensorRecord(in: data)
+        guard let mac = body["mac"] as? String, !mac.isEmpty else { return nil }
         return body
     }
 
     /// `authInfo`'s values win over the bound record's; an explicit null in
     /// `authInfo` never erases a value the bound record has.
-    static func merged(bound: [String: Any], authInfo: Data) -> [String: Any] {
+    static func merged(bound: [String: Any], authInfo: Data) throws -> [String: Any] {
         guard let auth = (try? JSONSerialization.jsonObject(with: authInfo) as? [String: Any])?["data"]
             as? [String: Any] else { return bound }
-        return bound.merging(auth.filter { !($0.value is NSNull) }) { _, fromAuthInfo in fromAuthInfo }
+        let record = SyaiBindResult.sensorRecord(in: auth)
+        if let boundMAC = bound["mac"] as? String, let authMAC = record["mac"] as? String,
+           boundMAC.caseInsensitiveCompare(authMAC) != .orderedSame {
+            throw LookupError.decode("authInfo answered for a different sensor")
+        }
+        return bound.merging(record.filter { !($0.value is NSNull) }) { _, fromAuthInfo in fromAuthInfo }
     }
 
     static func missingForAdoption(_ body: [String: Any]) -> Bool {
@@ -132,57 +137,33 @@ public struct SyaiBoundSensorLookup: Sendable {
         guard let mac = body["mac"] as? String, !mac.isEmpty else { throw LookupError.decode("no 'mac'") }
         guard let gsk = glucoseSecretKey, !gsk.isEmpty else { throw LookupError.noSecretKey }
 
-        let keyGroup: SyaiKeyGroup
-        do {
-            keyGroup = try SyaiServerCalibrationProvider.parseKeyGroup(
-                body: body, respMac: mac,
-                produceTimeRaw: (body["produceTime"] as? NSNumber)?.int64Value,
-                glucoseSecretKey: gsk
-            )
-        } catch { throw LookupError.decode("\(error)") }
+        guard let coefficient = body["coefficient"] as? String, !coefficient.isEmpty,
+              body["coeffUpdateTime"] is NSNumber else { throw LookupError.noCalibration }
 
-        guard let activeExpireTimeMs = (body["activeExpireTime"] as? NSNumber)?.doubleValue else {
-            throw LookupError.decode("no 'activeExpireTime'")
-        }
-        guard let preheatPeriodTimeMs = (body["preheatPeriodTime"] as? NSNumber)?.doubleValue else {
-            throw LookupError.decode("no 'preheatPeriodTime'")
+        let provisioning: SyaiProvisioning
+        do {
+            // Older takeover records use 1 for a missing B value.
+            provisioning = try SyaiServerCalibrationProvider.provisioning(
+                fromDeviceBody: body, mac: mac, glucoseSecretKey: gsk, fallbackB: 1
+            )
+        } catch let SyaiServerCalibrationProvider.ServerError.decode(message) {
+            throw LookupError.decode(message)
         }
 
-        // No default fallback: decoding a sensor on anything but its own
-        // coefficients would put plausible-but-wrong glucose into the loop.
-        guard let coeffB64 = body["coefficient"] as? String, !coeffB64.isEmpty,
-              let coeffUpdateTime = (body["coeffUpdateTime"] as? NSNumber)?.int64Value
-        else { throw LookupError.noCalibration }
-        let coefficients: [Double]
-        do {
-            coefficients = try SyaiCoefficientDecipher.decipher(
-                base64Coefficient: coeffB64, coeffUpdateTime: coeffUpdateTime,
-                mac: mac, glucoseSecretKey: gsk
-            )
-        } catch { throw LookupError.decode("coefficient decipher: \(error)") }
-
-        let produceTime = ((body["produceTime"] as? NSNumber)?.doubleValue)
-            .map { Date(timeIntervalSince1970: $0 / 1000) } ?? Date(timeIntervalSince1970: 0)
-        let activatedAt = ((body["activeTime"] as? NSNumber)?.doubleValue)
-            .flatMap { $0 > 0 ? Date(timeIntervalSince1970: $0 / 1000) : nil }
-
-        let deviceInfo = DeviceInfo(
-            mac: mac,
-            serialNo: body["serialNo"] as? String ?? "",
-            batchNo: body["batchNo"] as? String ?? "",
-            deviceType: body["deviceType"] as? String ?? "",
-            deviceVersion: body["deviceVersion"] as? String ?? "",
-            coefficients: coefficients,
-            // K/B only feed the activation write, which this path never does.
-            k: (body["calibrationValueK"] as? NSNumber)?.doubleValue ?? 1,
-            b: (body["calibrationValueB"] as? NSNumber)?.doubleValue ?? 1,
-            produceTime: produceTime,
-            activeDuration: activeExpireTimeMs / 1000,
-            preheatDuration: preheatPeriodTimeMs / 1000
-        )
+        let activatedAt = (body["activeTime"] as? NSNumber).flatMap { timestamp -> Date? in
+            let value = timestamp.doubleValue
+            guard value.isFinite, value > 0 else { return nil }
+            // Older preparation binds sent whole Unix seconds in this millisecond field.
+            if (1_000_000_000..<10_000_000_000).contains(value),
+               value >= provisioning.deviceInfo.produceTime.timeIntervalSince1970,
+               value <= Date().timeIntervalSince1970 {
+                return Date(timeIntervalSince1970: value)
+            }
+            return Date(timeIntervalSince1970: value / 1000)
+        }
         return SyaiBoundSensor(
-            deviceInfo: deviceInfo,
-            keyGroup: keyGroup,
+            deviceInfo: provisioning.deviceInfo,
+            keyGroup: provisioning.keyGroup,
             activatedAt: activatedAt
         )
     }

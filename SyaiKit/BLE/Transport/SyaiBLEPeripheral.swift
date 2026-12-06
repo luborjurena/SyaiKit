@@ -10,16 +10,31 @@
 import Foundation
 
 public final class SyaiBLEPeripheral: NSObject, SyaiGATTTransport, @unchecked Sendable {
-    private enum PeripheralError: Error, CustomStringConvertible {
+    enum PeripheralError: Error, CustomStringConvertible {
         case characteristicNotFound(CBUUID)
         case readFailed(String)
         case writeFailed(String)
+        case writeRejected(String)
         case disconnected
         case timeout
+        static func writeError(_ error: NSError) -> Self {
+            guard error.domain == CBATTErrorDomain else { return .writeFailed(error.localizedDescription) }
+            // Changing the duration cannot fix access rights or the payload's fixed size.
+            switch CBATTError.Code(rawValue: error.code) {
+            case .writeNotPermitted, .insufficientAuthentication, .insufficientAuthorization,
+                 .insufficientEncryption, .insufficientEncryptionKeySize, .requestNotSupported,
+                 .invalidAttributeValueLength:
+                return .writeFailed(error.localizedDescription)
+            default:
+                return .writeRejected(error.localizedDescription)
+            }
+        }
+
         var description: String {
             switch self {
             case let .characteristicNotFound(u): return "characteristic \(u) not found on sensor"
             case let .readFailed(m): return "GATT read failed: \(m)"
+            case let .writeRejected(m): return "sensor rejected GATT write: \(m)"
             case let .writeFailed(m): return "GATT write failed: \(m)"
             case .disconnected: return "sensor disconnected"
             case .timeout: return "GATT request timed out waiting on a response"
@@ -65,6 +80,25 @@ public final class SyaiBLEPeripheral: NSObject, SyaiGATTTransport, @unchecked Se
     func beginDiscovery(completion: @escaping (Result<Void, Error>) -> Void) {
         discoveryCompletion = completion
         peripheral.discoverServices(SyaiGATT.servicesToDiscover)
+    }
+
+    /// Rebuild characteristic handles on the authenticated link before programming it.
+    func rediscoverForActivation() async throws {
+        try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
+            queue.async {
+                guard !self.disconnected else { return continuation.resume(throwing: PeripheralError.disconnected) }
+                self.characteristics.removeAll()
+                self.discoveryError = nil
+                let timeout = DispatchWorkItem {
+                    self.finishDiscovery(.failure(PeripheralError.timeout))
+                }
+                self.beginDiscovery { result in
+                    timeout.cancel()
+                    continuation.resume(with: result)
+                }
+                self.queue.asyncAfter(deadline: .now() + Self.defaultTimeout * 2, execute: timeout)
+            }
+        }
     }
 
     private func finishDiscovery(_ result: Result<Void, Error>) {
@@ -275,7 +309,7 @@ extension SyaiBLEPeripheral: CBPeripheralDelegate {
         let cont = entry.continuation
 
         pendingWrites[characteristic.uuid] = waiting
-        if let error { cont.resume(throwing: PeripheralError.writeFailed(error.localizedDescription)) }
-        else { cont.resume() }
+        guard let error else { return cont.resume() }
+        cont.resume(throwing: PeripheralError.writeError(error as NSError))
     }
 }

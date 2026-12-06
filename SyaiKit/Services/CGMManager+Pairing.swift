@@ -12,10 +12,11 @@ import Foundation
 public extension SyaiCGMManager {
     func activateSensor(
         preselectedMAC: String? = nil,
+        extendSensor: Bool = false,
         onStage: @Sendable @escaping (SyaiPairingService.Stage) -> Void = { _ in }
     ) async throws {
         #if targetEnvironment(simulator)
-            try await simulateActivation(mac: preselectedMAC, onStage: onStage)
+            try await simulateActivation(mac: preselectedMAC, extendSensor: extendSensor, onStage: onStage)
         #else
         guard let sensorKit, let calibrationProvider else { throw AttachError.notConfigured }
 
@@ -29,9 +30,10 @@ public extension SyaiCGMManager {
             let pendingBind = state.sensors.pendingBind
             let outcome = try await service.activate(
                 preselectedIdentity: preselectedMAC.map { SyaiSensorIdentity(mac: $0) },
+                extendSensor: extendSensor,
                 pendingBind: { mac in pendingBind?.mac == mac ? pendingBind : nil },
                 onActivated: { [weak self] pending in
-                    Task { @MainActor in
+                    await MainActor.run {
                         guard let self else { return }
                         var updated = self.state
                         updated.sensors.setPendingBind(pending)

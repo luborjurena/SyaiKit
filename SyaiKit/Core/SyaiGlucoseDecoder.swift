@@ -43,44 +43,54 @@ public struct SyaiGlucoseDecoder {
     }
 
     public enum DecodeError: Error, Equatable, CustomStringConvertible {
+        case invalidSensorGlucose
+        case missingSensorMethod
         case nonFiniteGlucose
         case wrongCoefficientCount(Int)
 
         public var description: String {
             switch self {
+            case .invalidSensorGlucose: return "sensor method returned an invalid glucose value"
+            case .missingSensorMethod: return "16-coefficient calibration requires the sensor glucose method"
             case .nonFiniteGlucose:
                 return "glucose decode produced a non-finite value"
             case let .wrongCoefficientCount(count):
-                return "calibration has \(count) coefficients, expected \(SyaiGlucoseDecoder.coefficientCount)"
+                return "calibration has \(count) coefficients, expected 14 or 16"
             }
         }
     }
 
-    static let coefficientCount = 14
-
-    private let logger = SyaiLogger(category: "SyaiGlucoseDecoder")
+    private static let builtInProgram = SyaiRPNEvaluator.Program(glucoseProgram)
 
     public init() {}
 
     public func glucose(from raw: RawChannels, calibration: Calibration) throws -> Output {
         // Throw rather than trap: a corrupt persisted record must drop frames,
         // not crash the host app.
-        guard calibration.coefficients.count == Self.coefficientCount else {
+        let program: SyaiRPNEvaluator.Program
+        let mode: SyaiRPNEvaluator.Mode
+        switch calibration.coefficients.count {
+        case 14:
+            program = Self.builtInProgram
+            mode = .builtIn
+        case 16:
+            guard let method = calibration.sensorProgram else { throw DecodeError.missingSensorMethod }
+            program = method
+            mode = .sensorMethod
+        default:
             throw DecodeError.wrongCoefficientCount(calibration.coefficients.count)
         }
+        let env = SyaiRPNEvaluator.Environment(v: [raw.v0, raw.v1, raw.v2], c: calibration.coefficients)
+        let result = try SyaiRPNEvaluator.evaluateProgram(program, environment: env, mode: mode)
 
-        let env = SyaiRPNEvaluator.Environment(
-            v: [raw.v0, raw.v1, raw.v2],
-            c: calibration.coefficients
-        )
-
-        // The program emits integer mg/dL directly: it rounds its native
-        // mmol/L result to the sensor's own 0.1 mmol/L step first (`1 rd`),
-        // then converts with the molar-mass constant and rounds to whole
-        // mg/dL (`0 rd`), so the value forwarded to Loop is exactly what
-        // the sensor displays.
-        let rawGlucose = try SyaiRPNEvaluator.evaluateProgram(Self.glucoseProgram, environment: env)
-
+        // The built-in program emits mg/dL. The server method emits mmol/L.
+        let rawGlucose: Double
+        if mode == .sensorMethod {
+            guard (0.1...40).contains(result) else { throw DecodeError.invalidSensorGlucose }
+            rawGlucose = (result * Self.mmolToMgDL).rounded()
+        } else {
+            rawGlucose = result
+        }
         // NaN compares false against both clamps below and would pass through
         // as an ordinary in-range reading — and crash HKQuantity on the dosing
         // path. A non-finite result is a decode failure; drop the frame.

@@ -95,7 +95,12 @@ public extension SyaiCGMManager {
             }
         #endif
         guard let lookup = makeBoundSensorLookup() else { throw BoundSensorError.notConfigured }
-        return try await lookup.boundSensor()
+        let bound = try await lookup.boundSensor()
+        if let pending = state.sensors.pendingBind, (pending.preparationPeripheral != nil || pending.acceptedDuration != nil),
+           pending.mac.caseInsensitiveCompare(bound?.mac ?? "") == .orderedSame {
+            return nil
+        }
+        return bound
     }
 
     /// Takes over a sensor that is already activated and bound: no activation

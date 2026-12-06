@@ -147,6 +147,42 @@ final class SyaiServerCalibrationProviderTests: XCTestCase {
         XCTAssertEqual(provisioning.deviceInfo.preheatDuration, 1_800)
     }
 
+    func testSixteenFactoryCoefficientsAndMethodSurviveBindTakeoverAndRestore() throws {
+        var device = try deviceBody()
+        device.removeValue(forKey: "coefficient")
+        let methodTime = coeffUpdateTime + 7000
+        let method = "V0 C14 dv;R0 C15 ad;R1 1 rd"
+        let fields: [String: Any] = [
+            "coefficient": try encrypt(batchCSV + ",100,1.5", time: coeffUpdateTime),
+            "coeffUpdateTime": coeffUpdateTime,
+            "method": try encrypt(method, time: methodTime), "methodUpdateTime": methodTime
+        ]
+        let result = SyaiBindResult.parse(decryptedResponse: try response(["cgmDeviceRespVO": device, "cgmDeviceMethodVO": fields]))
+        let data = try XCTUnwrap(result.deviceRecord)
+        let record = try XCTUnwrap(JSONSerialization.jsonObject(with: data) as? [String: Any])
+        let preparation = try SyaiServerCalibrationProvider.provisioning(fromDeviceBody: record, mac: mac, glucoseSecretKey: gsk)
+        let takeover = try SyaiBoundSensorLookup.parse(body: record, glucoseSecretKey: gsk)
+        for info in [preparation.deviceInfo, takeover.deviceInfo] {
+            let restored = try XCTUnwrap(DeviceInfo(rawValue: info.rawValue))
+            XCTAssertEqual(restored.coefficients.count, 16)
+            XCTAssertEqual(restored.glucoseMethod, method)
+            let frame = SyaiActivationFrame.coefficientFrame(restored.coefficients)
+            XCTAssertEqual(frame.prefix(2), Data([0x09, 16]))
+            let glucose = try SyaiGlucoseDecoder().glucose(from: .init(v0: 450, v1: 20, v2: 10000), calibration: restored.calibration)
+            XCTAssertEqual(glucose.rawGlucoseMgDL, 108) // (450 / 100 + 1.5) mmol/L
+        }
+    }
+
+    func testSixteenCoefficientsRequireUsableSensorMethod() throws {
+        var body = try deviceBody()
+        body["coefficient"] = try encrypt(batchCSV + ",100,1.5", time: coeffUpdateTime)
+        body["methodUpdateTime"] = coeffUpdateTime
+        for method in [nil, "", "C16", "R0", "C14 ad", "C14 C15", "V0 unsupported"] as [String?] {
+            body["method"] = try method.map { try encrypt($0, time: coeffUpdateTime) }
+            XCTAssertThrowsError(try SyaiServerCalibrationProvider.provisioning(fromDeviceBody: body, mac: mac, glucoseSecretKey: gsk))
+        }
+    }
+
     /// No default fallback: a record missing anything the decode depends on is refused.
     func testIncompleteBoundRecordIsRefused() throws {
         for key in ["coefficient", "coeffUpdateTime", "keyA", "activeExpireTime", "preheatPeriodTime"] {

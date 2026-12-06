@@ -76,6 +76,23 @@ final class SyaiBoundSensorLookupTests: XCTestCase {
         XCTAssertEqual(sensor.activatedAt, Date(timeIntervalSince1970: Double(activeTime) / 1000))
     }
 
+    func testLegacyPreparationBindInSecondsRestoresTheActualStartAndEnd() throws {
+        var body = try boundBody(includeCoefficient: true)
+        body["activeTime"] = 1_796_515_200 // 2026-12-06 UTC, displayed as 1970-01-21 if divided by 1000
+        let sensor = try SyaiBoundSensorLookup.parse(body: body, glucoseSecretKey: gsk)
+        let start = try XCTUnwrap(sensor.activatedAt)
+        XCTAssertEqual(start, Date(timeIntervalSince1970: 1_796_515_200))
+        XCTAssertEqual(start.addingTimeInterval(sensor.deviceInfo.activeDuration), Date(timeIntervalSince1970: 1_797_724_800))
+    }
+
+    func testAbsentOrZeroActiveTimeLeavesStartUnknown() throws {
+        var body = try boundBody(includeCoefficient: true)
+        for value in [nil, 0] as [Int?] {
+            body["activeTime"] = value
+            XCTAssertNil(try SyaiBoundSensorLookup.parse(body: body, glucoseSecretKey: gsk).activatedAt)
+        }
+    }
+
     func testMissingCoefficientsRefusesTakeover() throws {
         let body = try boundBody(includeCoefficient: false)
         XCTAssertThrowsError(try SyaiBoundSensorLookup.parse(body: body, glucoseSecretKey: gsk)) { error in
@@ -98,6 +115,12 @@ final class SyaiBoundSensorLookupTests: XCTestCase {
         XCTAssertThrowsError(try SyaiBoundSensorLookup.parse(body: body, glucoseSecretKey: gsk))
     }
 
+    func testNestedAuthInfoForAnotherSensorCannotReplaceBoundRecord() throws {
+        let bound = try boundBody(includeCoefficient: true)
+        let authInfo = try response(["cgmDeviceRespVO": ["mac": "112233445566"]])
+        XCTAssertThrowsError(try SyaiBoundSensorLookup.merged(bound: bound, authInfo: authInfo))
+    }
+
     func testAuthInfoFillsKeysWithoutErasingBoundValues() throws {
         var bound = try boundBody(includeCoefficient: true)
         bound["keyA"] = nil
@@ -108,7 +131,7 @@ final class SyaiBoundSensorLookupTests: XCTestCase {
             "activeExpireTime": 1_814_400_000, "preheatPeriodTime": 1_800_000,
             "activeTime": NSNull()
         ])
-        let merged = SyaiBoundSensorLookup.merged(bound: bound, authInfo: authInfo)
+        let merged = try SyaiBoundSensorLookup.merged(bound: bound, authInfo: authInfo)
         XCTAssertFalse(SyaiBoundSensorLookup.missingForAdoption(merged))
 
         let sensor = try SyaiBoundSensorLookup.parse(body: merged, glucoseSecretKey: gsk)

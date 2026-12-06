@@ -10,6 +10,7 @@ import Foundation
 
 struct SyaiRPNEvaluator {
     enum EvalError: Error, CustomStringConvertible {
+        case invalidResult
         case unknownToken(String)
         case stackUnderflow(op: String)
         case emptyStatement
@@ -17,6 +18,7 @@ struct SyaiRPNEvaluator {
 
         var description: String {
             switch self {
+            case .invalidResult: return "RPN: expected one finite result"
             case let .unknownToken(t): return "RPN: unknown token '\(t)'"
             case let .stackUnderflow(op): return "RPN: stack underflow at '\(op)'"
             case .emptyStatement: return "RPN: empty statement"
@@ -36,65 +38,124 @@ struct SyaiRPNEvaluator {
         }
     }
 
-    static func evaluateProgram(_ program: String, environment: Environment) throws -> Double {
-        let statements = program
-            .split(separator: ";", omittingEmptySubsequences: false)
-            .map { $0.trimmingCharacters(in: .whitespaces) }
-            .filter { !$0.isEmpty }
-        guard !statements.isEmpty else { throw EvalError.emptyStatement }
+    /// Parsed once per calibration and reused for live and historical frames.
+    struct Program: Equatable, Sendable {
+        let source: String
+        fileprivate let statements: [[Instruction]]
 
+        init(_ source: String) {
+            self.source = source
+            statements = source.split(separator: ";")
+                .map { $0.trimmingCharacters(in: .whitespaces) }
+                .filter { !$0.isEmpty }
+                .map { $0.split(whereSeparator: { $0.isWhitespace }).map(Instruction.init) }
+        }
+
+        static func == (lhs: Self, rhs: Self) -> Bool { lhs.source == rhs.source }
+    }
+
+    fileprivate enum Instruction: Sendable {
+        case comparison(Comparison)
+        case binary(BinaryOp)
+        case round
+        case literal(Double)
+        case name(String)
+
+        init(_ field: Substring) {
+            let op = field.lowercased()
+            if let comparison = Comparison(rawValue: op) { self = .comparison(comparison) }
+            else if let binary = BinaryOp(rawValue: op) { self = .binary(binary) }
+            else if op == "rd" { self = .round }
+            else if let number = Double(field) { self = .literal(number) }
+            else { self = .name(String(field)) }
+        }
+    }
+
+    enum Mode { case builtIn, validateMethod, sensorMethod }
+
+    static func validateSensorMethod(_ method: String, coefficients: [Double]) throws {
+        // Check register references and stack shape without relying on a particular sensor reading.
+        _ = try evaluateProgram(Program(method), environment: Environment(v: [0, 0, 0], c: coefficients), mode: .validateMethod)
+    }
+
+    static func evaluateProgram(_ program: Program, environment: Environment, mode: Mode = .builtIn) throws -> Double {
+        guard !program.statements.isEmpty else { throw EvalError.emptyStatement }
         var env = environment
+        var stack: [Double] = []
         var last = 0.0
-        for (index, statement) in statements.enumerated() {
-            let value = try evaluateStatement(statement, environment: env)
-            env.values["R\(index)"] = value
-            last = value
+        for (index, instructions) in program.statements.enumerated() {
+            last = try evaluateStatement(instructions, environment: env, stack: &stack, mode: mode)
+            env.values["R\(index)"] = last
         }
         return last
     }
 
-    static func evaluateStatement(_ statement: String, environment: Environment) throws -> Double {
-        var stack: [Double] = []
-        let tokens = statement.split(separator: " ").map(String.init)
-        guard !tokens.isEmpty else { throw EvalError.emptyStatement }
-
-        for token in tokens {
-            if token == "le" || token == "gt" {
-                guard stack.count >= 3 else { throw EvalError.stackUnderflow(op: token) }
+    private static func evaluateStatement(
+        _ instructions: [Instruction], environment: Environment, stack: inout [Double], mode: Mode
+    ) throws -> Double {
+        guard !instructions.isEmpty else { throw EvalError.emptyStatement }
+        stack.removeAll(keepingCapacity: true)
+        for instruction in instructions {
+            switch instruction {
+            case let .comparison(comparison):
+                guard stack.count >= 3 else { throw EvalError.stackUnderflow(op: comparison.rawValue) }
                 let c = stack.removeLast()
                 let b = stack.removeLast()
                 let a = stack.removeLast()
-                let holds = token == "le" ? (a <= b) : (a > b)
-                stack.append(holds ? c : 0.0)
-            } else if let op = BinaryOp(rawValue: token) {
-                guard stack.count >= 2 else { throw EvalError.stackUnderflow(op: token) }
+                stack.append(comparison.matches(a, b) ? c : 0)
+            case let .binary(operation):
+                guard stack.count >= 2 else { throw EvalError.stackUnderflow(op: operation.rawValue) }
                 let b = stack.removeLast()
                 let a = stack.removeLast()
-                stack.append(op.apply(a, b))
-            } else if token == "rd" {
-                guard stack.count >= 2 else { throw EvalError.stackUnderflow(op: token) }
+                if mode == .sensorMethod, operation == .dv, b == 0 { throw EvalError.invalidResult }
+                stack.append(mode == .validateMethod ? 1 : operation.apply(a, b))
+            case .round:
+                guard stack.count >= 2 else { throw EvalError.stackUnderflow(op: "rd") }
                 let digits = stack.removeLast()
                 let value = stack.removeLast()
-                let scale = pow(10.0, digits)
-                stack.append((value * scale).rounded() / scale)
-            } else if let literal = Double(token) {
-                stack.append(literal)
-            } else if let named = environment.values[token] {
-                stack.append(named)
-            } else if token.first == "R" || token.first == "V" || token.first == "C" {
-                // Looks like a register/channel/coefficient reference but wasn't
-                // in the environment; surface it distinctly so a program that
-                // reads an unset register is an obvious bug, not a silent 0.
-                throw EvalError.unresolvedRegister(token)
-            } else {
-                throw EvalError.unknownToken(token)
+                switch mode {
+                case .sensorMethod:
+                    guard (0...15).contains(digits), digits.rounded() == digits,
+                          let rounded = Double(String(format: "%.*f", Int(digits), value)) else { throw EvalError.invalidResult }
+                    stack.append(rounded)
+                case .validateMethod:
+                    stack.append(1)
+                case .builtIn:
+                    let scale = pow(10.0, digits)
+                    stack.append((value * scale).rounded() / scale)
+                }
+            case let .literal(number):
+                guard number.isFinite else { throw EvalError.invalidResult }
+                stack.append(number)
+            case let .name(name):
+                guard let value = environment.values[name] else {
+                    if name.first == "R" || name.first == "V" || name.first == "C" {
+                        throw EvalError.unresolvedRegister(name)
+                    }
+                    throw EvalError.unknownToken(name)
+                }
+                stack.append(value)
             }
+            if mode == .sensorMethod, stack.last?.isFinite != true { throw EvalError.invalidResult }
         }
+        if mode != .builtIn, stack.count != 1 { throw EvalError.invalidResult }
         guard let first = stack.first else { throw EvalError.emptyStatement }
         return first
     }
 
-    private enum BinaryOp: String {
+    fileprivate enum Comparison: String, Sendable {
+        case le, gt, lt, ge
+        func matches(_ a: Double, _ b: Double) -> Bool {
+            switch self {
+            case .le: return a <= b
+            case .gt: return a > b
+            case .lt: return a < b
+            case .ge: return a >= b
+            }
+        }
+    }
+
+    fileprivate enum BinaryOp: String, Sendable {
         case ad
         case ml
         case dv

@@ -75,6 +75,19 @@ struct SyaiPairingView: View {
                     }
                 }
 
+                if viewModel.phase == .confirming || viewModel.phase == .picking {
+                    Button {
+                        viewModel.extendSensor.toggle()
+                    } label: {
+                        Label {
+                            Text("Try to extend sensor life to 30 days", comment: "Sensor life option")
+                        } icon: {
+                            Image(systemName: viewModel.extendSensor ? "checkmark.square.fill" : "square")
+                        }
+                    }
+                    .accessibilityAddTraits(viewModel.extendSensor ? .isSelected : [])
+                }
+
                 if viewModel.phase == .picking {
                     Section {
                         if viewModel.candidates.isEmpty {

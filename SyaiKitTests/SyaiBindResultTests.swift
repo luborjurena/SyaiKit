@@ -37,6 +37,24 @@ final class SyaiBindResultTests: XCTestCase {
         XCTAssertEqual(result.methodBlob, "QUJDQUJD")
     }
 
+    func testFlatAndNestedRecordsUseTheSameMethodMetadata() throws {
+        let device: [String: Any] = ["mac": "AABBCCDDEEFF", "method": "QUJD", "methodUpdateTime": 123, "methodId": 7]
+        let payloads: [[String: Any]] = [
+            device,
+            ["cgmDeviceRespVO": device, "cgmDeviceMethodVO": ["method": NSNull()]],
+            ["cgmDeviceRespVO": ["mac": "AABBCCDDEEFF"], "cgmDeviceMethodVO": device]
+        ]
+        for body in payloads {
+            let result = SyaiBindResult.parse(decryptedResponse: try responseData(["code": "OK", "data": body]))
+            XCTAssertEqual(result.methodId, 7)
+            XCTAssertEqual(result.methodUpdateTime, 123)
+            XCTAssertEqual(result.methodBlob, "QUJD")
+            let data = try XCTUnwrap(result.deviceRecord)
+            let record = try XCTUnwrap(JSONSerialization.jsonObject(with: data) as? [String: Any])
+            XCTAssertEqual(record["method"] as? String, result.methodBlob)
+        }
+    }
+
     /// Older/slimmer responses: no `cgmDeviceMethodVO` (or a JSON null, as the
     /// app sees pre-activation) ⇒ nil method fields, code preserved, no throw.
     func testMissingMethodVOYieldsNilFields() throws {

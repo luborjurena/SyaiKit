@@ -32,8 +32,7 @@ public enum SyaiActivationFrame {
     /// `writeCoefficientList` frame opcode.
     public static let opCoefficient: UInt8 = 0x09
 
-    /// Never written — kept as a named constant so a regression test can assert
-    /// against a symbol instead of a magic byte.
+    /// Factory calibration for newer sensors.
     public static let opCalibration: UInt8 = 0x0B
 
     /// `writeCmd` activation arm: the single atomic write that starts the 14-day

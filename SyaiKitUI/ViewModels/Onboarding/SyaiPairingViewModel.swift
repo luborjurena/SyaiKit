@@ -24,6 +24,7 @@ import SyaiKit
 
     @Published var phase: Phase = .scanning
     @Published var candidates: [SyaiSensorCandidate] = []
+    @Published var extendSensor = false
     @Published var selectedMAC: String?
     /// Set when the MAC came from the applicator's QR code rather than from
     /// BLE discovery; the confirmation card shows it instead of a candidate.
@@ -155,7 +156,7 @@ import SyaiKit
         task = Task { [weak self] in
             guard let self else { return }
             do {
-                try await self.cgmManager.activateSensor(preselectedMAC: mac, onStage: { [weak self] stage in
+                try await self.cgmManager.activateSensor(preselectedMAC: mac, extendSensor: self.extendSensor, onStage: { [weak self] stage in
                     Task { @MainActor in
                         self?.statusText = Self.text(for: stage)
                     }
